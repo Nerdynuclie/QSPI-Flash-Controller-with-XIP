@@ -26,7 +26,8 @@ module qspi_ice
     input wire [7:0]  mode_byte,
     input wire [7:0]  dummy_cycles,
     input wire [15:0] data_len,
-
+    //TX fifo
+    input  wire        tx_fifo_full,
     //CMD FIFO
     input  wire        cmd_fifo_full,
     output reg         cmd_fifo_wr_en,
@@ -108,7 +109,7 @@ begin
         if(start)
         begin
 
-            if(cmd_fifo_full)
+            if(cmd_fifo_full && !qspi_done && tx_fifo_full)
             begin
                 error <= 1'b1;
             end
