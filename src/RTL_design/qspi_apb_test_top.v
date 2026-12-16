@@ -22,6 +22,7 @@ module qspi_apb_test_top
     input  wire [APB_DATA_WIDTH-1:0]     PWDATA,
     output wire                          PREADY,
     output wire [APB_DATA_WIDTH-1:0]     PRDATA,
+    output wire                          PERROR,
 
     // QSPI IO
     inout  wire [IO_WIDTH-1:0]           io,
@@ -274,6 +275,7 @@ qspi_apb_regbank u_apb
     .PWDATA         (PWDATA),
     .PREADY         (PREADY),
     .PRDATA         (PRDATA),
+    .PERROR         (PERROR),
 
     .tx_fifo_wr_en  (tx_fifo_wr_en),
     .tx_fifo_wdata  (tx_fifo_wdata),
@@ -340,6 +342,8 @@ qspi_ice u_ice
     .mode_byte      (mode_byte),
     .dummy_cycles   (dummy_cycles),
     .data_len       (data_len),
+
+    .tx_fifo_full   (tx_fifo_full),
 
     .cmd_fifo_full  (cmd_fifo_full),
 
