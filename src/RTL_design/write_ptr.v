@@ -1,43 +1,25 @@
-module write_ptr #(parameter DEPTH=8) ( wr_clk , wr_rst , wr_en, wr_ptr , req_to_rdptr , fifo_full, wr_addr);
-localparam width=$clog2(DEPTH);
-//input ports
-input wire              wr_clk;
-input wire              wr_rst;
-input wire              wr_en;
-input wire [width:0]    req_to_rdptr;
+module write_ptr #(parameter DEPTH=8) (
+    input  wire wr_clk, wr_rst, wr_en,
+    input  wire [$clog2(DEPTH):0] req_to_rdptr,
+    output reg  [$clog2(DEPTH):0] wr_ptr,
+    output wire [$clog2(DEPTH)-1:0] wr_addr,
+    output reg                    fifo_full
+);
+    localparam AW = $clog2(DEPTH);
+    // req_to_rdptr is already synchronized and converted to binary.
+    wire push = wr_en && !fifo_full;
+    wire [AW:0] wr_ptr_next = wr_ptr + {{AW{1'b0}}, push};
+    wire [AW:0] full_target = {~req_to_rdptr[AW],req_to_rdptr[AW-1:0]};
+    assign wr_addr = wr_ptr[AW-1:0];
 
-//output
-output reg [width:0]    wr_ptr;
-wire [width:0] wr_ptr_next;
-
-assign wr_ptr_next = wr_ptr + 1'b1;
-output reg [width-1:0]  wr_addr;
-output reg              fifo_full;
-
-always @(posedge wr_clk or negedge wr_rst) begin
-    if(!wr_rst) begin
-        wr_ptr<=0;
-        wr_addr<=0;
-        fifo_full<=0;
+    always @(posedge wr_clk or negedge wr_rst) begin
+        if (!wr_rst) begin
+            wr_ptr    <= 0;
+            fifo_full <= 1'b0;
+        end else begin
+            wr_ptr    <= wr_ptr_next;
+            // Recheck even with no write. A reader may have freed space.
+            fifo_full <= (wr_ptr_next == full_target);
+        end
     end
-    else begin
-        if(wr_en) begin
-            if(!({~wr_ptr_next[width],wr_ptr_next[width-1:0]}!=req_to_rdptr)) begin
-                fifo_full <= 1'b1;
-            end 
-            else begin
-                wr_ptr    <= wr_ptr + 1'b1;
-                wr_addr   <= wr_addr + 1'b1;
-                fifo_full <= 0;
-            end
-    end
-    else begin
-        wr_ptr    <= wr_ptr;
-        wr_addr   <= wr_addr;
-        fifo_full <= fifo_full;
-    
-    end
-end
-end
 endmodule
-
