@@ -56,7 +56,6 @@ wire [7:0] mode_byte;
 wire [7:0] dummy_cycles;
 wire [15:0] data_len;
 
-wire start_qspi;
 // Status
 
 wire busy;
@@ -99,10 +98,7 @@ wire [CMD_FIFO_WIDTH-1:0]    cmd_fifo_rdata;
 wire        cmd_fifo_full;
 wire        cmd_fifo_empty;
 
-
-
 // Decoder Outputs
-wire        cmd_valid;
 
 wire        dec_is_read;
 wire        dec_is_write;
@@ -130,22 +126,14 @@ wire [15:0] dec_data_len;
 wire [APB_DATA_WIDTH-1:0] qspi_read_data;
 wire        qspi_busy;
 wire        qspi_done;
-wire        qspi_error;
-
 
 //CLK DIV
 wire        spi_clk;
-wire        sample_edge;
-wire        shift_edge;
 
 wire cmd_fifo_rd_en;
-reg  cmd_fifo_rd_en_r;
 reg  cmd_read_pending;
 
-
 reg [CMD_FIFO_WIDTH-1:0] txn_desc_reg;
-
-wire spi_clk_enable;
 
 //RESET SYNC  (spi_clk domain)
 wire spi_rst_n;
@@ -157,92 +145,52 @@ reset_sync u_reset_sync_spi
     .sync_rst_n  (spi_rst_n)
 );
 
+// Request, capture and launch are separate. The FIFO read data is registered.
+// Keep the descriptor unchanged until the serial operation finishes.
+reg desc_valid;
+wire returns_data = dec_is_read && dec_data_en && (dec_data_len != 0);
+wire needs_tx = dec_is_write && dec_data_en && (dec_data_len != 0);
+// The FSM sees the registered launch at the next falling edge.
+reg start_pulse_spi;
+wire can_launch = desc_valid && !qspi_busy && !qspi_done &&
+                       (!needs_tx || !tx_fifo_empty) &&
+                       (!returns_data || !rx_fifo_full);
+assign cmd_fifo_rd_en = !cmd_fifo_empty && !cmd_read_pending &&
+                        !desc_valid && !start_pulse_spi && !qspi_busy && !qspi_done;
 
-reg start_pulse_spi_r;
-
-always @(posedge spi_clk or negedge spi_rst_n)
-begin
-    if(!spi_rst_n)
-    begin
-        cmd_read_pending  <= 1'b0;
-        txn_desc_reg      <= {CMD_FIFO_WIDTH{1'b0}};
-        start_pulse_spi_r <= 1'b0;
-    end
-    else
-    begin
-        start_pulse_spi_r <= 1'b0;   // default: single-cycle pulse
-
-        if(cmd_fifo_rd_en)
-        begin
-            cmd_read_pending <= 1'b1;
-        end
-        else if(cmd_read_pending)
-        begin
-            txn_desc_reg      <= cmd_fifo_rdata;
-            cmd_read_pending  <= 1'b0;
-            start_pulse_spi_r <= 1'b1;   // fire once txn_desc_reg is valid
-        end
+always @(posedge spi_clk or negedge spi_rst_n) begin
+    if (!spi_rst_n) begin
+        cmd_read_pending <= 1'b0;
+        desc_valid       <= 1'b0;
+        start_pulse_spi  <= 1'b0;
+        txn_desc_reg     <= 0;
+    end else begin
+        cmd_read_pending <= cmd_fifo_rd_en;
+        start_pulse_spi  <= can_launch;
+        if (cmd_read_pending) begin
+            txn_desc_reg <= cmd_fifo_rdata;
+            desc_valid   <= 1'b1;
+        end else if (can_launch) desc_valid <= 1'b0;
     end
 end
 
-wire start_pulse_spi;
-assign start_pulse_spi = start_pulse_spi_r;
-
-
-// qspi_done : spi_clk -> PCLK synchronizer + edge detect
-
+// Do not signal a read completion before the asynchronous FIFO crosses.
+// Only commands without an RX payload use this single-bit CDC path.
+reg nonread_done_spi;
 wire qspi_done_sync;
-
-two_ff_sync sync_done
-(
-    .clk  (PCLK),
-    .rst  (PRESETn),
-    .din  (qspi_done),
-    .dout (qspi_done_sync)
-);
-
 reg qspi_done_d;
-
-always @(posedge PCLK or negedge PRESETn)
-begin
-    if(!PRESETn)
-        qspi_done_d <= 1'b0;
-    else
-        qspi_done_d <= qspi_done_sync;
+wire qspi_done_pulse = qspi_done_sync && !qspi_done_d;
+always @(posedge spi_clk or negedge spi_rst_n) begin
+    if (!spi_rst_n) nonread_done_spi <= 1'b0;
+    else nonread_done_spi <= qspi_done && !returns_data;
 end
-
-wire qspi_done_pulse;
-
-assign qspi_done_pulse =
-       qspi_done_sync &
-      ~qspi_done_d;
-
-
-// qspi_busy : spi_clk -> PCLK synchronizer
-wire qspi_busy_pclk_sync;
-
-two_ff_sync sync_busy
-(
-    .clk  (PCLK),
-    .rst  (PRESETn),
-    .din  (qspi_busy),
-    .dout (qspi_busy_pclk_sync)
+two_ff_sync sync_done (
+    .clk(PCLK), .rst(PRESETn), .din(nonread_done_spi), .dout(qspi_done_sync)
 );
-
-// cmd_fifo read-request generation (spi_clk domain,
-// matches rd_clk of u_cmd_fifo)
-assign cmd_fifo_rd_en = cmd_fifo_rd_en_r;
-
-always @(posedge spi_clk or negedge spi_rst_n)
-begin
-    if(!spi_rst_n)
-        cmd_fifo_rd_en_r <= 1'b0;
-    else
-        cmd_fifo_rd_en_r <= (!cmd_fifo_empty &&
-                             !qspi_busy &&
-                             !cmd_read_pending);
+always @(posedge PCLK or negedge PRESETn) begin
+    if (!PRESETn) qspi_done_d <= 1'b0;
+    else qspi_done_d <= qspi_done_sync;
 end
-
 
 clk_div u_clk_div
 (
@@ -259,7 +207,6 @@ clk_div u_clk_div
 
     .SCLK           (spi_clk)
 );
-
 
 // APB REGBANK
 
@@ -315,7 +262,7 @@ qspi_apb_regbank u_apb
 
 // ICE
 
-qspi_ice u_ice
+qspi_ice #(.CMD_DEPTH(CMD_FIFO_DEPTH), .TX_DEPTH(TX_FIFO_DEPTH)) u_ice
 (
     .clk            (PCLK),
     .rst_n          (PRESETn),
@@ -343,14 +290,14 @@ qspi_ice u_ice
     .dummy_cycles   (dummy_cycles),
     .data_len       (data_len),
 
-    .tx_fifo_full   (tx_fifo_full),
+    .tx_push        (tx_fifo_wr_en && !tx_fifo_full),
 
     .cmd_fifo_full  (cmd_fifo_full),
 
     .cmd_fifo_wr_en (cmd_fifo_wr_en),
     .cmd_fifo_wdata (cmd_fifo_wdata),
 
-    .qspi_done      (qspi_done_sync),
+    .qspi_done      (qspi_done_pulse),
 
     .rx_fifo_rdata  (rx_fifo_rdata),
     .rx_fifo_empty  (rx_fifo_empty),
@@ -386,8 +333,6 @@ u_cmd_fifo
     .fifo_full  (cmd_fifo_full),
     .fifo_empty (cmd_fifo_empty)
 );
-
-
 
 // TX FIFO
 
@@ -435,39 +380,12 @@ u_rx_fifo
     .fifo_empty (rx_fifo_empty)
 );
 
+// WREN precedes every write. The synchronous TX pop therefore completes
+// long before the write data phase. Only payload writes consume TX words.
+assign tx_fifo_rd_en = start_pulse_spi && needs_tx;
 
-// TX FIFO READ
-// (was gated on undriven 'start_qspi' - now uses the
-//  real spi_clk-domain start pulse, matches rd_clk)
-
-assign tx_fifo_rd_en =
-       start_pulse_spi &&
-       dec_is_write &&
-       !tx_fifo_empty;
-
-// RX FIFO WRITE
-
-reg qspi_done_spi_d;
-
-always @(posedge spi_clk or negedge spi_rst_n)
-begin
-    if(!spi_rst_n)
-        qspi_done_spi_d <= 1'b0;
-    else
-        qspi_done_spi_d <= qspi_done;
-end
-
-wire qspi_done_pulse_spi;
-
-assign qspi_done_pulse_spi =
-       qspi_done &
-      ~qspi_done_spi_d;
-
-assign rx_fifo_wr_en =
-       qspi_done_pulse_spi &&
-       dec_is_read &&
-       !rx_fifo_full;
-
+// A read reserves an RX slot before launch. There is only one SPI producer.
+assign rx_fifo_wr_en = qspi_done && returns_data && !rx_fifo_full;
 assign rx_fifo_wdata = qspi_read_data;
 
 // DECODER
@@ -497,9 +415,6 @@ qspi_decoder u_decoder
     .dummy_cycles      (dec_dummy_cycles),
     .data_len          (dec_data_len)
 );
-
-
-
 
 // QSPI CONTROLLER
 
@@ -545,7 +460,7 @@ u_qspi
 
     .busy           (qspi_busy),
     .done           (qspi_done),
-    .error          (qspi_error)
+    .error          ()
 );
 
 endmodule
